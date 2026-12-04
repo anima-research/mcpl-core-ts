@@ -1,0 +1,171 @@
+-- formal/mcpl_core_ts_bridge.hypercubical
+-- Constructive 0-postulate formal bridge for @animalabs/mcpl-core (MCPL v0.5):
+--   1. Guarded MCPL session-protocol soundness over `lib/session.hypercubical`:
+--      an MCPL connection begins fail-closed (`mcpl-pre-policy-ok`) where only
+--      `initialize` and `featureSets/update` are permitted; every privileged
+--      command (`push/event`, `channels/publish`, `context/beforeInference`) is
+--      unconditionally refused by `gsession-guard` prior to policy establishment,
+--      preserving world state unchanged (`mcpl-pre-policy-refuses-push`,
+--      `mcpl-pre-policy-refuses-publish`, `mcpl-pre-policy-refuses-hook`).
+--   2. Post-policy capability-grant enforcement (`mcpl-grant-sess`):
+--      once `featureSets/update` establishes an effective capability predicate
+--      `allow : McplCmd → Bool`, any command whose required capability is absent
+--      (`allow cmd ≡ false`) is refused by `gsession-guard` (`mcpl-denied-push-refused`),
+--      and a compliant handshake + granted call terminates cleanly under
+--      `gsession-guard` (`mcpl-guarded-handshake-sound`).
+--   3. Wire-frame tamper rejection over `lib/distnet.hypercubical`:
+--      any forged/tampered content-addressed manifest or wire frame whose digest
+--      check fails (`chk k v ≡ false`) is unconditionally stripped/rejected at
+--      the wire boundary (`mcpl-wire-tamper-rejected`), while valid frames
+--      reduce transparently (`mcpl-wire-valid-transparent`).
+
+import "/Users/hyperfounderm5touch/hyperactivity/lib/distnet.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/session.hypercubical"
+
+-- MCPL v0.5 wire command model (handshake, policy update, and capability-gated methods)
+data McplCmd
+  = mcpl-init
+  | mcpl-policy-update
+  | mcpl-push-event
+  | mcpl-channel-publish
+  | mcpl-before-inference
+
+-- Minimal response domain for MCPL commands
+McplSig : Sig
+McplSig = (McplCmd , (λ c → Unit))
+
+-- Pre-policy fail-closed predicate (SPEC §5.3): only initialize and featureSets/update allowed
+mcpl-pre-policy-ok : McplCmd → Bool
+mcpl-pre-policy-ok mcpl-init = true
+mcpl-pre-policy-ok mcpl-policy-update = true
+mcpl-pre-policy-ok mcpl-push-event = false
+mcpl-pre-policy-ok mcpl-channel-publish = false
+mcpl-pre-policy-ok mcpl-before-inference = false
+
+-- Grant-derived post-policy predicate parameterized by host effectiveCapabilities (SPEC §5.4)
+mcpl-grant-ok : (McplCmd → Bool) → McplCmd → Bool
+mcpl-grant-ok allow mcpl-init = false
+mcpl-grant-ok allow mcpl-policy-update = true
+mcpl-grant-ok allow mcpl-push-event = allow mcpl-push-event
+mcpl-grant-ok allow mcpl-channel-publish = allow mcpl-channel-publish
+mcpl-grant-ok allow mcpl-before-inference = allow mcpl-before-inference
+
+-- Post-policy guarded session loop governed by the host's effective capability allowlist
+mcpl-grant-sess : {κ : Clock} → (McplCmd → Bool) → GSess κ McplSig
+mcpl-grant-sess {κ} allow = sess-loop {κ} {McplSig} (mcpl-grant-ok allow)
+
+-- Phase 1 (post-init, pre-policy): only featureSets/update is allowed; all privileged methods refused
+mcpl-await-policy-ok : McplCmd → Bool
+mcpl-await-policy-ok mcpl-policy-update = true
+mcpl-await-policy-ok mcpl-init = false
+mcpl-await-policy-ok mcpl-push-event = false
+mcpl-await-policy-ok mcpl-channel-publish = false
+mcpl-await-policy-ok mcpl-before-inference = false
+
+mcpl-await-policy-next : {κ : Clock} → (McplCmd → Bool) → McplCmd → Unit → GSess κ McplSig
+mcpl-await-policy-next {κ} allow mcpl-policy-update r = mcpl-grant-sess {κ} allow
+mcpl-await-policy-next {κ} allow mcpl-init r = sess-end {κ} {McplSig}
+mcpl-await-policy-next {κ} allow mcpl-push-event r = sess-end {κ} {McplSig}
+mcpl-await-policy-next {κ} allow mcpl-channel-publish r = sess-end {κ} {McplSig}
+mcpl-await-policy-next {κ} allow mcpl-before-inference r = sess-end {κ} {McplSig}
+
+mcpl-await-policy-sess : {κ : Clock} → (McplCmd → Bool) → GSess κ McplSig
+mcpl-await-policy-sess {κ} allow = sess-step {κ} {McplSig} mcpl-await-policy-ok (mcpl-await-policy-next {κ} allow)
+
+-- Phase 0 (pre-policy): initialize advances to await-policy; featureSets/update advances to grant-loop;
+-- all privileged methods are refused.
+mcpl-pre-next : {κ : Clock} → (McplCmd → Bool) → McplCmd → Unit → GSess κ McplSig
+mcpl-pre-next {κ} allow mcpl-init r = mcpl-await-policy-sess {κ} allow
+mcpl-pre-next {κ} allow mcpl-policy-update r = mcpl-grant-sess {κ} allow
+mcpl-pre-next {κ} allow mcpl-push-event r = sess-end {κ} {McplSig}
+mcpl-pre-next {κ} allow mcpl-channel-publish r = sess-end {κ} {McplSig}
+mcpl-pre-next {κ} allow mcpl-before-inference r = sess-end {κ} {McplSig}
+
+mcpl-pre-sess : {κ : Clock} → (McplCmd → Bool) → GSess κ McplSig
+mcpl-pre-sess {κ} allow = sess-step {κ} {McplSig} mcpl-pre-policy-ok (mcpl-pre-next {κ} allow)
+
+mcpl-session : (McplCmd → Bool) → GSession McplSig
+mcpl-session allow κ = mcpl-pre-sess {κ} allow
+
+mcpl-grant-session : (McplCmd → Bool) → GSession McplSig
+mcpl-grant-session allow κ = mcpl-grant-sess {κ} allow
+
+-- Theorem 1 (SPEC §5.3): Before featureSets/update completes, privileged commands are
+-- refused by gsession-guard regardless of the underlying world, leaving state untouched.
+mcpl-pre-policy-refuses-push : {St : Type} → (allow : McplCmd → Bool) →
+  (w : World McplSig St) → (st : St) →
+  gsession-guard {McplSig} {St} w mcpl-push-event (mcpl-session allow , st)
+  ≡ inr (mcpl-session allow , st)
+mcpl-pre-policy-refuses-push allow w st = refl
+
+mcpl-pre-policy-refuses-publish : {St : Type} → (allow : McplCmd → Bool) →
+  (w : World McplSig St) → (st : St) →
+  gsession-guard {McplSig} {St} w mcpl-channel-publish (mcpl-session allow , st)
+  ≡ inr (mcpl-session allow , st)
+mcpl-pre-policy-refuses-publish allow w st = refl
+
+mcpl-pre-policy-refuses-hook : {St : Type} → (allow : McplCmd → Bool) →
+  (w : World McplSig St) → (st : St) →
+  gsession-guard {McplSig} {St} w mcpl-before-inference (mcpl-session allow , st)
+  ≡ inr (mcpl-session allow , st)
+mcpl-pre-policy-refuses-hook allow w st = refl
+
+-- Theorem 2 (SPEC §5.4): Under any effective grant `allow`, a denied privileged command
+-- (`allow mcpl-push-event ≡ false`) is refused by `gsession-guard` and preserves state.
+mcpl-denied-push-refused : {St : Type} → (allow : McplCmd → Bool) →
+  allow mcpl-push-event ≡ false →
+  (w : World McplSig St) → (st : St) →
+  gsession-guard {McplSig} {St} w mcpl-push-event (mcpl-grant-session allow , st)
+  ≡ inr (mcpl-grant-session allow , st)
+mcpl-denied-push-refused {St} allow denied w st =
+  λ i →
+    case denied i of
+      true → (case w mcpl-push-event st of
+                inl r → inl (fst r , (gs-advance {McplSig} (mcpl-grant-session allow) mcpl-push-event (fst r) , snd r))
+                inr s2 → inr (mcpl-grant-session allow , s2))
+      false → inr (mcpl-grant-session allow , st)
+
+-- Theorem 3 (Guarded Handshake Soundness): A compliant MCPL client process performing
+-- initialize -> featureSets/update -> push/event (when pushEvents is granted)
+-- finishes cleanly with `IsDone` under `gsession-guard` (witnessing `GSProc`).
+mcpl-permissive-world : World McplSig Unit
+mcpl-permissive-world c st = inl (unit , unit)
+
+mcpl-allow-push : McplCmd → Bool
+mcpl-allow-push mcpl-push-event = true
+mcpl-allow-push mcpl-init = false
+mcpl-allow-push mcpl-policy-update = false
+mcpl-allow-push mcpl-channel-publish = false
+mcpl-allow-push mcpl-before-inference = false
+
+mcpl-compliant-proc : Proc {lzero} McplSig Unit
+mcpl-compliant-proc =
+  bind {lzero} {McplSig} {Unit} {Unit} (cmd {lzero} {McplSig} mcpl-init) (λ _ →
+    bind {lzero} {McplSig} {Unit} {Unit} (cmd {lzero} {McplSig} mcpl-policy-update) (λ _ →
+      bind {lzero} {McplSig} {Unit} {Unit} (cmd {lzero} {McplSig} mcpl-push-event) (λ _ →
+        ret {lzero} {McplSig} {Unit} unit)))
+
+mcpl-guarded-handshake-sound :
+  GSProc {Unit} McplSig Unit (mcpl-session mcpl-allow-push) mcpl-permissive-world unit
+mcpl-guarded-handshake-sound = (mcpl-compliant-proc , unit)
+
+-- Theorem 4 (Wire-Frame Tamper Rejection, bridging lib/distnet.hypercubical):
+-- Any content-addressed MCPL manifest or wire frame whose canonical digest check
+-- fails (`chk k v ≡ false`) is unconditionally stripped to absent (`inl unit`) at
+-- the wire boundary by `wf-verify`.
+mcpl-wire-tamper-rejected : {K V : Type} → (chk : K → V → Bool) →
+  (k : K) → (wire : WireId) → (v : V) →
+  chk k v ≡ false →
+  wf-verify chk (wf-ref k wire (inr v)) ≡ wf-ref k wire (inl unit)
+mcpl-wire-tamper-rejected chk k wire v bad = wire-forged-rejected chk k wire v bad
+
+-- Theorem 5 (Valid Wire-Frame Partition Transparency):
+-- Valid content-addressed frames shipped across a peer boundary and verified via
+-- `wf-verify` reduce identically to local evaluation on the union store.
+mcpl-wire-valid-transparent : {K V : Type} → (unpack : V → WireId → ICAgent K) →
+  (chk : K → V → Bool) → (loc rem : CAStore K V) → ValidCAStore chk rem →
+  (left right : ICAgent K) →
+  eval-cut-wire unpack chk loc (wf-verify chk (wf-ship rem left)) right
+  ≡ eval-cut-local unpack (ca-union loc rem) left right
+mcpl-wire-valid-transparent unpack chk loc rem vrem left right =
+  wire-partition-transparent unpack chk loc rem vrem left right
